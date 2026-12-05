@@ -2,6 +2,12 @@
 
 Version / 版: `v0.4.1` (2026-09-23) - https://github.com/aon-co-jp/open-cuda/releases/tag/v0.4.1
 
+## Windows
+
+| File | Size | SHA-256 |
+|---|---|---|
+| [opencuda-diag-windows-x86_64-setup.exe](https://github.com/aon-co-jp/open-cuda/releases/download/v0.4.1/opencuda-diag-windows-x86_64-setup.exe) | 2.1 MB | b5c0027003b2b1f00aed5468c177e7bafd3ff05a38aa19eb23ccb529ea482bbf |
+
 ## Linux
 
 | File | Size | SHA-256 |
