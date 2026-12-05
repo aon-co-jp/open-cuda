@@ -68,6 +68,17 @@ jobs:
         with:
           name: opencuda-diag-windows-x86_64
           path: opencuda-diag-windows-x86_64.zip
+      - name: Build Windows installer (.exe, Inno Setup)
+        shell: pwsh
+        run: |
+          choco install innosetup -y --no-progress
+          $v = if ($env:GITHUB_REF_TYPE -eq "tag") { $env:GITHUB_REF_NAME.TrimStart("v") } else { "0.0.0" }
+          & "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe" "/DMyAppVersion=$v" "/DSrcDir=$PWD\dist-zip" "/O$PWD\installer-out" "/Fopencuda-diag-windows-x86_64-setup" "installer\windows\opencuda-diag.iss"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - uses: actions/upload-artifact@v4
+        with:
+          name: opencuda-diag-windows-x86_64-setup
+          path: installer-out/opencuda-diag-windows-x86_64-setup.exe
 
 
   build-windows-arm64:
@@ -90,6 +101,17 @@ jobs:
         with:
           name: opencuda-diag-windows-aarch64
           path: opencuda-diag-windows-aarch64.zip
+      - name: Build Windows installer (.exe, Inno Setup)
+        shell: pwsh
+        run: |
+          choco install innosetup -y --no-progress
+          $v = if ($env:GITHUB_REF_TYPE -eq "tag") { $env:GITHUB_REF_NAME.TrimStart("v") } else { "0.0.0" }
+          & "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe" "/DMyAppVersion=$v" "/DSrcDir=$PWD\dist-zip" /DIsArm64 "/O$PWD\installer-out" "/Fopencuda-diag-windows-aarch64-setup" "installer\windows\opencuda-diag.iss"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - uses: actions/upload-artifact@v4
+        with:
+          name: opencuda-diag-windows-aarch64-setup
+          path: installer-out/opencuda-diag-windows-aarch64-setup.exe
 
   release:
     name: GitHub Releaseへ添付
@@ -103,3 +125,5 @@ jobs:
           files: |
             opencuda-diag-linux-x86_64/opencuda-diag-linux-x86_64.tar.gz
             opencuda-diag-windows-x86_64/opencuda-diag-windows-x86_64.zip
+            opencuda-diag-windows-x86_64-setup/opencuda-diag-windows-x86_64-setup.exe
+            opencuda-diag-windows-aarch64-setup/opencuda-diag-windows-aarch64-setup.exe
