@@ -919,3 +919,9 @@ English: With `QWEN_KV_INT8=1`, each head's K/V per token is rounded to INT8 (ab
 ## 2026-12-01 windows 0.101
 **日本語**: opencuda-directx の windows を 0.62→0.101.0 へ。Windowsで `cargo check/test --features real-dx12` 成功(9件)。実GPU動作は未確認。
 **English**: opencuda-directx moved windows 0.62 to 0.101.0; `cargo check/test --features real-dx12` pass on Windows (9 tests). Real-GPU behavior unverified.
+
+## 2026-12-05 Windows インストーラー / Windows installer
+
+**日本語**: 最新リリースに Windows 用 `.exe` インストーラー(x64、未署名)と SHA-256 を添付し、一時フォルダーへのインストールとアンインストールを確認しました。今後のタグはリリースの CI が作ります(ARM64 版は CI のビルドのみ確認)。同じ AppId(製品識別子)を保つので、新しい版を入れると旧版はその場で置き換わります。
+
+**English**: A Windows `.exe` installer (x64, unsigned) with SHA-256 is attached to the latest release; install and uninstall into a temporary folder were verified. Future tags build it in the release CI (ARM64 was only build-checked). The AppId (product id) is stable, so installing a newer version replaces the old one in place.
