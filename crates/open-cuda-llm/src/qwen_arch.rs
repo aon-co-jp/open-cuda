@@ -213,6 +213,8 @@ impl LayerCache {
 pub struct QwenModel {
     config: QwenConfig,
     embed_tokens: Vec<f32>, // [vocab_size, hidden_size] 行優先(embeddingルックアップ用、転置不要)
+    /// 量子化読み込みかつ重み共有のとき、埋め込み表はINT8でこちらに持つ(`embed_tokens`は空)。
+    embed_q: Option<crate::fast::EmbedQ>,
     layers: Vec<QwenLayer>,
     norm: RmsNorm,
     /// `tie_word_embeddings=true`なら`None`(`embed_tokens`を転置して使う)。
@@ -228,7 +230,7 @@ impl QwenModel {
         let layers = (0..config.num_layers).map(|_| QwenLayer::random(&mut rng, &config)).collect();
         let norm = RmsNorm::identity(config.hidden_size, config.rms_norm_eps);
         let lm_head = if config.tie_word_embeddings { None } else { Some(Linear::random(&mut rng, config.hidden_size, config.vocab_size)) };
-        Self { config, embed_tokens, layers, norm, lm_head, skip: Vec::new() }
+        Self { config, embed_tokens, embed_q: None, layers, norm, lm_head, skip: Vec::new() }
     }
 
     /// 実在の学習済み重み(Qwen2/Qwen2.5、`config.json` + 単一ファイルの
@@ -311,7 +313,13 @@ impl QwenModel {
             Some(Linear { weight_t, bias: vec![0.0; config.vocab_size], in_dim: hidden, out_dim: config.vocab_size, spirv_matmul: None, dxil_offload: None, fp8_weight: None, qint_weight: None })
         };
 
-        Ok(Self { config, embed_tokens, layers, norm, lm_head, skip: Vec::new() })
+        let mut embed_tokens = embed_tokens;
+        let embed_q = (device.is_some() && lm_head.is_none() && table.default != Precision::F32).then(|| crate::fast::EmbedQ::new(&embed_tokens, hidden));
+        if embed_q.is_some() {
+            embed_tokens = Vec::new();
+        }
+
+        Ok(Self { config, embed_tokens, embed_q, layers, norm, lm_head, skip: Vec::new() })
     }
 
     /// 指定した層を計算から外す(残差接続のおかげで素通しになる)。層0は位置計算に使うため不可。
@@ -437,7 +445,7 @@ impl QwenModel {
 
         let tok = token_id as usize;
         ensure!(tok < cfg.vocab_size, "open-cuda-llm: token id {tok} out of vocab range {}", cfg.vocab_size);
-        let mut hidden_state = self.embed_tokens[tok * hidden..(tok + 1) * hidden].to_vec();
+        let mut hidden_state = self.embed_row(tok);
 
         for (li, (layer, cache)) in self.layers.iter().zip(caches.iter_mut()).enumerate() {
             if self.skip.get(li).copied().unwrap_or(false) {
@@ -472,6 +480,10 @@ impl QwenModel {
                 let mut q_h = q[qh * head_dim..(qh + 1) * head_dim].to_vec();
                 apply_rope(&mut q_h, &cos, &sin);
 
+                if layer.mla.is_none() {
+                    cache.kv[kvh].attend_one(&q_h, &mut context[qh * head_dim..(qh + 1) * head_dim]);
+                    continue;
+                }
                 let proj = layer.mla.as_ref().map(|v| &v[kvh]);
                 let (k_all, v_all) = cache.kv[kvh].current_kv(device, head_dim, proj, None)?;
                 let n = cache.kv[kvh].n;
@@ -510,6 +522,7 @@ impl QwenModel {
 
         let logits = match &self.lm_head {
             Some(head) => head.forward(device, &hidden_state, 1)?,
+            None if self.embed_q.is_some() => self.embed_q.as_ref().map(|e| e.logits(&hidden_state)).unwrap_or_default(),
             None => {
                 // weight tying: embed_tokens([vocab,hidden]) を転置せず、
                 // 素朴な内積で vocab_size ぶんのlogitsを計算する
@@ -552,7 +565,7 @@ impl QwenModel {
         for (i, &t) in token_ids.iter().enumerate() {
             let tok = t as usize;
             ensure!(tok < cfg.vocab_size, "open-cuda-llm: token id {tok} out of vocab range {}", cfg.vocab_size);
-            x[i * hidden..(i + 1) * hidden].copy_from_slice(&self.embed_tokens[tok * hidden..(tok + 1) * hidden]);
+            x[i * hidden..(i + 1) * hidden].copy_from_slice(&self.embed_row(tok));
         }
         let rope: Vec<(Vec<f32>, Vec<f32>)> = (0..seq).map(|i| rope_cos_sin(head_dim, cfg.rope_theta, pos0 + i)).collect();
         let scale = 1.0 / (head_dim as f32).sqrt();
@@ -646,6 +659,9 @@ impl QwenModel {
     fn tied_logits(&self, device: &dyn GpuDevice, x: &[f32], seq: usize) -> Vec<f32> {
         let hidden = self.config.hidden_size;
         let vocab = self.config.vocab_size;
+        if let Some(e) = &self.embed_q {
+            return x.chunks_exact(hidden).take(seq).flat_map(|row| e.logits(row)).collect();
+        }
         let mut xt = vec![0.0f32; hidden * seq];
         for i in 0..seq {
             for h in 0..hidden {
@@ -772,6 +788,42 @@ impl QwenModel {
     /// `GptModel::generate_with_repetition_penalty`と同じ呼び出し規約。
     pub fn generate(&self, device: &std::sync::Arc<dyn GpuDevice>, prompt_ids: &[u32], max_new_tokens: usize) -> Result<Vec<u32>> {
         self.generate_with_repetition_penalty(device, prompt_ids, max_new_tokens, 1.0)
+    }
+
+    fn embed_row(&self, token: usize) -> Vec<f32> {
+        let hidden = self.config.hidden_size;
+        match &self.embed_q {
+            Some(e) => e.row(token),
+            None => self.embed_tokens[token * hidden..(token + 1) * hidden].to_vec(),
+        }
+    }
+
+    /// 停止トークン(会話の区切りなど)が出たら止める生成。停止トークンは結果に含めない。
+    pub fn generate_until(&self, device: &std::sync::Arc<dyn GpuDevice>, prompt_ids: &[u32], max_new_tokens: usize, penalty: f32, stop: &[u32]) -> Result<Vec<u32>> {
+        ensure!(!prompt_ids.is_empty(), "open-cuda-llm: prompt must not be empty");
+        let device_ref = device.as_ref();
+        let mut caches = self.new_caches();
+        let mut logits = Vec::new();
+        for &id in prompt_ids {
+            logits = self.forward_step(device_ref, id, &mut caches)?;
+        }
+        let mut seen: std::collections::HashSet<u32> = std::collections::HashSet::new();
+        let mut generated = Vec::new();
+        while generated.len() < max_new_tokens {
+            if penalty != 1.0 {
+                apply_repetition_penalty(&mut logits, &seen, penalty);
+            }
+            let next = argmax(&logits);
+            if stop.contains(&next) {
+                break;
+            }
+            generated.push(next);
+            seen.insert(next);
+            if generated.len() < max_new_tokens {
+                logits = self.forward_step(device_ref, next, &mut caches)?;
+            }
+        }
+        Ok(generated)
     }
 
     pub fn generate_with_repetition_penalty(&self, device: &std::sync::Arc<dyn GpuDevice>, prompt_ids: &[u32], max_new_tokens: usize, penalty: f32) -> Result<Vec<u32>> {

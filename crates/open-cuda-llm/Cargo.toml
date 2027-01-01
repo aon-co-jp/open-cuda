@@ -13,6 +13,7 @@ sonic-rs = "0.5"
 opencuda-core.workspace = true
 opencuda-blas.workspace = true
 anyhow.workspace = true
+rayon = "1"
 tracing.workspace = true
 safetensors = "0.8"
 memmap2 = "0.9"

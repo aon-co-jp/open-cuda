@@ -44,6 +44,7 @@ use serde::Deserialize;
 /// Qwen2/Qwen2.5系(RoPE・GQA・RMSNorm・SwiGLU)アーキテクチャの新しい
 /// forward pass経路(2026-09-11新設、`qwen_arch.rs`のモジュールdoc参照)。
 /// 既存の`GptModel`(GPT-2系)経路とは独立・並行。
+mod fast;
 mod qwen_arch;
 pub use qwen_arch::{QwenConfig, QwenModel};
 // Precision / PrecisionTable は下で定義(同一クレート直下)。
@@ -917,6 +918,15 @@ impl Linear {
             }
             return Ok(out);
         }
+        if let (1, Some(QInt::I8(t))) = (seq_len, &self.qint_weight) {
+            if t.group_size == self.out_dim && t.data.len() == self.in_dim * self.out_dim {
+                let mut out = fast::matvec_i8(x, &t.data, &t.scales, self.out_dim);
+                for (o, b) in out.iter_mut().zip(&self.bias) {
+                    *o += b;
+                }
+                return Ok(out);
+            }
+        }
         if let Some(q) = &self.qint_weight {
             let result = match q {
                 QInt::I8(t) => opencuda_blas::sgemm_int8_weight(seq_len, self.in_dim, self.out_dim, x, t)?,
@@ -1499,6 +1509,30 @@ impl KvCacheHead {
         q8_row(k_row, &mut self.k_q, &mut self.k_s);
         q8_row(v_row, &mut self.v_q, &mut self.v_s);
         self.n += 1;
+    }
+
+    /// 1クエリぶんの Attention。キャッシュを行列へ展開せず、行ごとに内積を取る。
+    fn attend_one(&self, q: &[f32], out: &mut [f32]) {
+        let d = q.len();
+        let scale = 1.0 / (d as f32).sqrt();
+        let mut p: Vec<f32> = if self.k_q.is_empty() {
+            self.k.chunks_exact(d).map(|k| k.iter().zip(q).map(|(a, b)| a * b).sum::<f32>() * scale).collect()
+        } else {
+            self.k_q.chunks_exact(d).zip(&self.k_s).map(|(k, &s)| fast::dot_i8(q, k) * s * scale).collect()
+        };
+        fast::softmax(&mut p);
+        out.fill(0.0);
+        if self.v_q.is_empty() {
+            for (v, &w) in self.v.chunks_exact(d).zip(&p) {
+                for (o, x) in out.iter_mut().zip(v) {
+                    *o += w * x;
+                }
+            }
+        } else {
+            for ((v, &s), &w) in self.v_q.chunks_exact(d).zip(&self.v_s).zip(&p) {
+                fast::axpy_i8(out, v, w * s);
+            }
+        }
     }
 
     /// 保持中のK/Vを f32 の行列として返す(INT8保持なら復元、通常なら借用)。
